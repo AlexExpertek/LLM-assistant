@@ -1,0 +1,160 @@
+bash <<'BASH'
+set -euo pipefail
+umask 077
+cd /home/stdadmin/LLM-assistant/tender-ai-platform-v6.2
+log=$(mktemp "$PWD/dashboard-gaps-$(date +%Y%m%d-%H%M%S)-XXXXXX.log")
+printf 'Лог %s\n' "$log"
+docker compose exec -T app python -B -u - 2>&1 <<'PY' | tee "$log"
+import ast, json, re
+from collections import Counter,defaultdict
+from datetime import datetime,timezone
+from zoneinfo import ZoneInfo
+from pathlib import Path
+from sqlalchemy import select,event
+from app.db.session import SyncSessionLocal,sync_engine
+from app.models.database import Tender,Document,ProcessingStatus,TenderStatus
+from app.reports import active_tenders,manual_analysis,review_dashboard,public_intake as intake,dashboard_handoff as h
+from app.reports.dashboard_eligibility import evaluate_dashboard_tender
+from app.reports.review_dismissals import is_dismissed
+from app.marketplace_discovery.review_store import list_review_candidates
+from app.sources.purchase_subject import blocked_tender
+from app.sources.eis_freshness import eligibility
+from app.scoring.product_scope import item_in_scope
+from app.scoring.selection_policy import qualifies
+from app.sources.metal_it import adapter as metal
+from app.marketplace_discovery.primary.metal_it_search import deadline
+from app import workers
+now=datetime.now(timezone.utc)
+msk=ZoneInfo("Europe/Moscow")
+targets=[("metal_it","663979772"),("tektorg","20665136"),("tender_pro","1285427"),
+ ("tender_pro","1274244"),("roseltorg","B2412261229154:1"),("roseltorg","B2412261713126:1"),
+ ("rad","gpmslt19718u80000q59rcvbdapta2d4"),("bidzaar","01a27eca-0966-7b92-bca9-4a2f59873ccc"),("gpb","2162896")]
+errors=[]
+def show(tag,**info):
+    print(json.dumps(dict(check=tag,**info),ensure_ascii=False,default=str),flush=True)
+def at(x):
+    if not x:return None
+    if not isinstance(x,datetime):x=datetime.fromisoformat(str(x).replace('Z','+00:00'))
+    if x.tzinfo is None:x=x.replace(tzinfo=timezone.utc)
+    return x.astimezone(msk).strftime("%d.%m.%Y %H:%M")
+def code(x):
+    if x is None:return None
+    x=str(getattr(x,'value',x))
+    return x if re.fullmatch(r'[A-Za-z0-9_:.+-]{1,96}',x) else 'other'
+def error(layer,e):
+    errors.append(layer)
+    msg=str(e)
+    show("GAP_ERROR",layer=layer,error_type=type(e).__name__,
+         reason=msg if re.fullmatch(r'(?:metal_it_[a-z_]+|http_[0-9]{3}|graphql_error|response_too_large)',msg) else None)
+def attempt(name,fn):
+    try:return fn()
+    except Exception as exc:error(name,exc)
+def asdict(x):return x if isinstance(x,dict) else {}
+@event.listens_for(sync_engine,'begin')
+def protect(conn):
+    if conn.dialect.name=='postgresql':
+        conn.exec_driver_sql('SET TRANSACTION READ ONLY')
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '30s'")
+    elif conn.dialect.name=='sqlite':conn.exec_driver_sql('PRAGMA query_only=ON')
+    else:raise RuntimeError('unsupported_database')
+show('GAP_START',time_msk=at(now),read_only=True,targets=len(targets))
+def worker_check():
+    path=Path(next(iter(workers.__path__))) / 'tasks_manual_analysis.py'
+    fn=next(n for n in ast.parse(path.read_text(encoding='utf8')).body if getattr(n,'name','')=='resolve_card')
+    found=[]
+    for x in ast.walk(fn):
+        if isinstance(x,ast.IfExp) and isinstance(x.body,ast.Call) and getattr(x.body.func,'attr','')=='fetch_by_id' and any(kw.arg=='source_url' for kw in x.body.keywords):
+            if isinstance(x.test,ast.Compare) and isinstance(x.test.ops[0],ast.In) and getattr(x.test.left,'id','')=='source':
+                found.append('metal_it' in ast.literal_eval(x.test.comparators[0]))
+    show('GAP_WORKER_CODE',container='app',manual_branch_passes_metal_url=found[0] if len(found)==1 else None)
+attempt('worker_code',worker_check)
+screen=defaultdict(list)
+for section,fn in [('suitable',active_tenders.get_tender_dashboard),('manual',manual_analysis.selected_rows),('review',lambda:review_dashboard.get_review_dashboard()['tenders'])]:
+    data=attempt(section,fn)
+    if data is not None:
+        for row in data:screen[h.key(row)].append(section)
+screen_ok=not any(s in errors for s in ['suitable','manual','review'])
+index=attempt('index',lambda:h.load_index(now))
+manual=attempt('selections',lambda:{h.key(r):r for r in manual_analysis.rows()})
+review=attempt('review_store',lambda:{h.key(r) for r in list_review_candidates(None)})
+public=attempt('intake',lambda:{(s,str(n)) for s,n,*_ in intake.rows()})
+def report(src,num):
+    filename=h.root()/'marketplace_primary'/(src+'.json')
+    if not filename.is_file():return {'file':False}
+    if filename.is_symlink() or filename.stat().st_size>24000000:raise ValueError('invalid_report')
+    rep=json.loads(filename.read_text(encoding='utf8'))
+    rows=h.project(src,rep,now,Counter())
+    pip=[code(p.get('status')) for p in rep.get('pipeline') or [] if isinstance(p,dict) and num in [str(p.get(k)) for k in ('external_id','number','canonical_number')]]
+    return dict(at_msk=at(rep.get('checked_at')),projection=('not_listed' if num not in rows else 'held' if rows[num] is None else 'candidate'),pipeline=pip[:8])
+def database(src,num):
+    with SyncSessionLocal() as db:
+        t=db.execute(select(Tender).where(Tender.source==src,Tender.external_id==num)).scalar_one_or_none()
+        if t is None:return dict(found=False)
+        raw=asdict(t.raw_payload)
+        quality=asdict(raw.get('document_quality'))
+        fail=asdict(raw.get('analysis_failure'))
+        docs=Counter(code(x) or 'unknown' for x in db.execute(select(Document.ocr_status).where(Document.tender_id==t.id)).scalars())
+        positions=[dict(product_name=i.name,product_type=i.product_type,alloy=i.alloy,mass_kg=i.mass_kg,
+            quantity=i.quantity,unit=i.unit,thickness_mm=i.thickness_mm,standard=i.standard,coating=i.coating_type)
+            for lot in t.lots or [] for i in lot.items or []]
+        origin='lots' if positions else 'source'
+        if not positions:positions=[h.raw_position(p,k) for k,p in enumerate(raw.get('positions') or [],1) if isinstance(p,dict)]
+        record=dict(source=src,external_id=num,title=t.title,raw_payload=raw,status=code(t.status),
+            processing_status=code(t.processing_status),analysis_done=bool(t.analysis_done),positions=positions)
+        v=evaluate_dashboard_tender(record)
+        gate=eligibility(src,t.submission_deadline,raw,t.is_active)
+        subject=asdict(blocked_tender(t)).get('reason')
+        review_state=(t.status in (TenderStatus.MANUAL_REVIEW,TenderStatus.NEEDS_CLARIFICATION) or
+            t.processing_status in [ProcessingStatus.DISCOVERED,ProcessingStatus.FAILED,ProcessingStatus.DOCUMENTS_PENDING,
+                ProcessingStatus.INGESTED,ProcessingStatus.DOCUMENTS_READY,ProcessingStatus.ANALYZING])
+        return dict(found=True,active=t.is_active,deadline_msk=at(t.submission_deadline),updated_msk=at(t.updated_at),
+            status=code(t.status),processing=code(t.processing_status),analysis_done=t.analysis_done,
+            freshness=code(gate),review_state=review_state,subject=code(subject),
+            subject_type=code(asdict(raw.get('subject_screening')).get('subject_type')),
+            scope=bool(item_in_scope({'title':t.title,'raw_payload':raw})),price_only=bool(intake.db_price(t)),
+            documents=dict(docs),quality=code(quality.get('state')),failure=code(fail.get('code')),
+            retryable=fail.get('retryable') if isinstance(fail.get('retryable'),bool) else None,
+            positions=len(positions),origin=origin if positions else None,over_threshold=sum(bool(qualifies(p)) for p in positions),
+            suitable_rule=code(v.reason))
+def inspect_one(src,num):
+    key=src,num
+    removed=is_dismissed(*key)
+    rec=manual.get(key) if manual is not None else None
+    stored=None
+    if index is not None:
+        rows,counters=index
+        stamp,r=rows.get(key,(None,None))
+        stored=dict(result='missing' if key not in rows else 'held' if r is None else 'candidate',
+            seen_msk=at(datetime.fromtimestamp(stamp,timezone.utc)) if stamp else None,
+            deadline_msk=at(r.get('submission_deadline')) if r else None,
+            errors={s:dict((f,counters.get(s,{}).get(f)) for f in ('read_error','write_error') if counters.get(s,{}).get(f)) for s in [src,'_index'] if any(counters.get(s,{}).get(f) for f in ('read_error','write_error'))})
+        if stored['errors']:errors.append(src+'.index_warning')
+    info=attempt(src+'.db.'+num,lambda:database(src,num))
+    show('GAP_CARD',source=src,number=num,sections=screen.get(key,[]) if screen_ok else None,
+        dismissed=removed,selected=(key in manual if manual is not None else None),
+        manual_flow=({k:code(rec.get(k)) for k in ('state','stage')} if rec else None),
+        in_review_store=key in review if review is not None else None,
+        in_public_intake=key in public if public is not None else None,index=stored,
+        last_report=attempt(src+'.report.'+num,lambda:report(src,num)),db=info)
+for src,num in targets:attempt(src+'.'+num,lambda:inspect_one(src,num))
+def current_metal():
+    src,num=targets[0]
+    if is_dismissed(src,num):
+        show('GAP_METAL_PUBLIC',number=num,skipped='manually_dismissed')
+        return
+    trade=metal.request('getTradeInfo',metal.DETAIL,{'id':int(num)}).get('trade')
+    if not isinstance(trade,dict) or str(trade.get('id'))!=num:raise ValueError('metal_it_response_identity_mismatch')
+    checked=datetime.now(timezone.utc)
+    row,reason=metal.parse_trade(trade,checked)
+    show('GAP_METAL_PUBLIC',number=num,at_msk=at(checked),deadline_msk=at(deadline(trade.get('bidSubmissionEndDate'))),
+        lots=len(trade.get('lots') or []),stage=code(trade.get('processStatus')),rule=code(reason) or 'passed_preliminary',
+        qualifying_positions=len((row or {}).get('qualifying_positions') or []),
+        max_position_kg=(row or {}).get('mass_kg'),pieces_if_mass_unknown=(row or {}).get('qualifying_piece_count'))
+    if row:
+        card=metal.build_card(trade,num,row['source_url'],checked)
+        show('GAP_METAL_DOCUMENTS',listed=len(card.documents),downloaded=0,contents_verified=False)
+attempt('metal_public',current_metal)
+show('GAP_END',read_only=True,submitted=0,errors=errors,result='partial' if errors else 'complete')
+if errors:raise SystemExit(2)
+PY
+BASH

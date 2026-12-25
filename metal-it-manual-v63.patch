@@ -1,0 +1,11 @@
+--- a/app/workers/tasks_manual_analysis.py
++++ b/app/workers/tasks_manual_analysis.py
+@@ -62,7 +62,7 @@
+         # GPB's public procedure ID is not the numeric ID in its card URL.
+         # Pass the saved URL to the adapter, which validates both identifiers.
+         # Never construct a guessed /procedures/... URL from the procedure ID.
+-        card=adapter.fetch_by_id(number,source_url=url) if source in ('zakupki_gov_ru','gpb','comita','torgi223') else adapter.fetch_by_id(number)
++        card=adapter.fetch_by_id(number,source_url=url) if source in ('zakupki_gov_ru','gpb','comita','torgi223','metal_it') else adapter.fetch_by_id(number)
+     if card is None or (card.source,str(card.external_id))!=expected:
+         raise ValueError('Не подтверждена идентичность карточки площадки')
+     if prepare_bundle is not None:
